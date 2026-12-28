@@ -1,3 +1,5 @@
+import { moneyToKobo } from "./money.ts";
+
 export type LedgerRow = {
   customer: string;
   customerTin: string;
@@ -22,7 +24,7 @@ function normalizeHeader(value: string) {
   return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
 }
 
-function parseCsvRows(input: string): string[][] {
+function parseCsvRows(input: string): string[][] | null {
   const rows: string[][] = [];
   let row: string[] = [];
   let field = "";
@@ -54,6 +56,7 @@ function parseCsvRows(input: string): string[][] {
     }
   }
 
+  if (quoted) return null;
   row.push(field.trim());
   if (row.some(Boolean)) rows.push(row);
   return rows;
@@ -63,14 +66,9 @@ function columnIndex(headers: string[], names: readonly string[]) {
   return headers.findIndex((header) => names.includes(header));
 }
 
-function moneyToKobo(value: string) {
-  const normalized = value.replace(/[₦,\s]/g, "").replace(/^NGN/i, "");
-  const amount = Number(normalized);
-  return Number.isFinite(amount) ? Math.round(amount * 100) : Number.NaN;
-}
-
 export function parseLedgerCsv(input: string): { rows: LedgerRow[]; errors: string[] } {
   const parsed = parseCsvRows(input);
+  if (!parsed) return { rows: [], errors: ["CSV contains an unclosed quoted field."] };
   if (parsed.length < 2) return { rows: [], errors: ["CSV must contain a header and at least one data row."] };
 
   const headers = parsed[0].map(normalizeHeader);
@@ -98,12 +96,12 @@ export function parseLedgerCsv(input: string): { rows: LedgerRow[]; errors: stri
     const rowNumber = offset + 2;
     const gross = moneyToKobo(values[indexes.invoiceGross] ?? "");
     const net = moneyToKobo(values[indexes.paymentNet] ?? "");
-    const explicitWht = indexes.expectedWht >= 0 ? moneyToKobo(values[indexes.expectedWht] ?? "") : Number.NaN;
-    const expected = Number.isFinite(explicitWht) ? explicitWht : gross - net;
+    const explicitWht = values[indexes.expectedWht]?.trim();
+    const expected = explicitWht ? moneyToKobo(explicitWht) : gross - net;
     const customer = values[indexes.customer]?.trim() ?? "";
     const invoiceReference = values[indexes.invoiceReference]?.trim() ?? "";
 
-    if (!customer || !invoiceReference || !Number.isFinite(gross) || !Number.isFinite(net) || expected <= 0) {
+    if (!customer || !invoiceReference || !Number.isFinite(gross) || !Number.isFinite(net) || !Number.isFinite(expected) || expected <= 0) {
       errors.push(`Row ${rowNumber}: customer, invoice reference, gross, net, and a positive WHT gap are required.`);
       continue;
     }
@@ -118,6 +116,6 @@ export function parseLedgerCsv(input: string): { rows: LedgerRow[]; errors: stri
       reportingPeriod: indexes.reportingPeriod >= 0 ? values[indexes.reportingPeriod]?.trim() ?? "" : "",
     });
   }
-  if (parsed.length > 251) errors.push("Only the first 250 data rows were imported in this MVP.");
+  if (parsed.length > 251) errors.push("Only the first 250 data rows were evaluated.");
   return { rows, errors };
 }

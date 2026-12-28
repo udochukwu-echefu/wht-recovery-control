@@ -1,4 +1,4 @@
-import { desc, eq } from "drizzle-orm";
+import { desc, eq, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { ensureSchema } from "@/db/ensure";
 import { auditEvents } from "@/db/schema";
@@ -10,7 +10,7 @@ export async function GET(request: Request) {
   if (!caseId) return Response.json({ error: "caseId is required." }, { status: 400 });
   try {
     await ensureSchema();
-    const rows = await getDb().select().from(auditEvents).where(eq(auditEvents.caseId, caseId)).orderBy(desc(auditEvents.createdAt)).limit(100);
+    const rows = await getDb().select().from(auditEvents).where(eq(auditEvents.caseId, caseId)).orderBy(desc(auditEvents.createdAt), desc(sql`rowid`)).limit(100);
     return Response.json({ events: rows });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unexpected audit error.";

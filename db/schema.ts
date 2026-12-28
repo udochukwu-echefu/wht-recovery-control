@@ -1,7 +1,3 @@
-// Intentionally empty by default.
-// Add Drizzle tables here when the site actually needs a database.
-// See examples/d1/db/schema.ts for an opt-in example.
-export {};
 import { sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
@@ -84,3 +80,11 @@ export const auditEvents = sqliteTable(
   },
   (table) => [index("idx_audit_events_case_created").on(table.caseId, table.createdAt)],
 );
+
+
+// Older versions replaced the ledger source and period with receipt values.
+// A receipt-only period is not independent ledger evidence.
+export const ledgerPeriod = sql<string>`CASE WHEN EXISTS (
+  SELECT 1 FROM evidence_documents d
+  WHERE d.id = ${recoveryCases.sourceDocumentId} AND d.kind = 'wht_receipt'
+) THEN '' ELSE ${recoveryCases.reportingPeriod} END`;

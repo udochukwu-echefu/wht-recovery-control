@@ -37,3 +37,15 @@ Required columns: `customer`, `invoice_reference`, `invoice_gross`, and `payment
 - Tax rules and administrative procedures are versioned configuration
 - Originals in R2; structured cases, provenance, and audit events in D1
 - DeepSeek handles text interpretation; OCR remains a separate preprocessing concern
+
+## Verification
+
+Run `npm test` for the production build, rendered workspace and intake tests. Run
+`npm run test:integration` with loopback sockets available to exercise the built
+worker against temporary D1 and R2 bindings. The integration test intercepts model
+requests and deliberately forces failed audit writes to verify rollback.
+
+An empty workspace shows a labelled demo. Saved records replace it on intake.
+The case list shows the 500 most recently updated cases. Original ledger periods
+overwritten by earlier releases cannot be recovered from the case row. These
+cases show a missing ledger period until reconciled with the original source.

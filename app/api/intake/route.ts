@@ -1,7 +1,9 @@
-import { and, desc, eq, ne } from "drizzle-orm";
-import { getDb, getDeepSeekConfig, getEvidenceBucket } from "@/db";
+import { and, eq, ne } from "drizzle-orm";
+import { uploadFormat } from "@/lib/upload";
+import { importLedger, recordReceipt } from "@/db/writes";
+import { getD1, getDb, getDeepSeekConfig, getEvidenceBucket } from "@/db";
 import { ensureSchema } from "@/db/ensure";
-import { auditEvents, evidenceDocuments, extractedFields, recoveryCases } from "@/db/schema";
+import { auditEvents, evidenceDocuments, extractedFields, ledgerPeriod, recoveryCases } from "@/db/schema";
 import { parseLedgerCsv } from "@/lib/csv";
 import { chooseReceiptCandidate, evaluateReceiptMatch } from "@/lib/matching";
 import { extractReceiptText } from "@/lib/deepseek-extraction";
@@ -9,7 +11,6 @@ import { extractReceiptText } from "@/lib/deepseek-extraction";
 export const runtime = "edge";
 
 const MAX_FILE_BYTES = 1024 * 1024;
-const allowedTypes = new Set(["text/csv", "text/plain", "application/pdf", "image/png", "image/jpeg", "image/webp"]);
 
 function jsonError(error: unknown, status = 500) {
   const message = error instanceof Error ? error.message : "Unexpected intake error.";
@@ -31,7 +32,6 @@ export async function POST(request: Request) {
   if (declaredLength > MAX_FILE_BYTES + 100_000) return jsonError(new Error("Maximum upload size is 1 MB."), 413);
 
   let storedKey = "";
-  let documentPersisted = false;
   let persistedDocumentId = "";
   try {
     await ensureSchema();
@@ -40,16 +40,16 @@ export async function POST(request: Request) {
     if (!(upload instanceof File)) return jsonError(new Error("A file is required."), 400);
     if (upload.size === 0 || upload.size > MAX_FILE_BYTES) return jsonError(new Error("File must be between 1 byte and 1 MB."), 413);
 
-    const lowerName = upload.name.toLowerCase();
-    const isCsv = lowerName.endsWith(".csv") || upload.type === "text/csv";
-    const isTextReceipt = lowerName.endsWith(".txt") || upload.type === "text/plain";
-    const isReceipt = isTextReceipt || lowerName.endsWith(".pdf") || upload.type.startsWith("image/");
-    if ((!allowedTypes.has(upload.type) && !isCsv && !isReceipt) || (!isCsv && !isReceipt)) {
+    const format = uploadFormat(upload);
+    const isCsv = format === "csv";
+    const isTextReceipt = format === "txt";
+    if (!format) {
       return jsonError(new Error("Use CSV for ledgers, or TXT/PDF/PNG/JPEG/WebP for receipts."), 415);
     }
 
     const bytes = await upload.arrayBuffer();
-    const [hash, documentId] = await Promise.all([sha256Hex(bytes), Promise.resolve(crypto.randomUUID())]);
+    const hash = await sha256Hex(bytes);
+    const documentId = crypto.randomUUID();
     storedKey = `evidence/${new Date().toISOString().slice(0, 10)}/${documentId}-${safeFileName(upload.name)}`;
     const bucket = getEvidenceBucket();
     await bucket.put(storedKey, bytes, {
@@ -68,7 +68,6 @@ export async function POST(request: Request) {
       kind: isCsv ? "ledger_csv" : "wht_receipt",
       status: "processing",
     });
-    documentPersisted = true;
     persistedDocumentId = documentId;
     await db.insert(auditEvents).values({ id: crypto.randomUUID(), documentId, eventType: "DOCUMENT_UPLOADED", actor: "reviewer", detailJson: JSON.stringify({ fileName: upload.name, sha256: hash }) });
 
@@ -79,12 +78,7 @@ export async function POST(request: Request) {
         return Response.json({ document: { id: documentId, fileName: upload.name, status: "validation_failed", rowCount: 0 }, errors: parsed.errors }, { status: 422 });
       }
 
-      for (const row of parsed.rows) {
-        const caseId = `WHT-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
-        await db.insert(recoveryCases).values({ id: caseId, ...row, sourceDocumentId: documentId });
-        await db.insert(auditEvents).values({ id: crypto.randomUUID(), caseId, documentId, eventType: "CASE_CREATED", actor: "system", detailJson: JSON.stringify({ ruleVersion: "2026.07", source: upload.name }) });
-      }
-      await db.update(evidenceDocuments).set({ status: "validated", rowCount: parsed.rows.length }).where(eq(evidenceDocuments.id, documentId));
+      await importLedger(getD1(), documentId, upload.name, parsed.rows);
       return Response.json({ document: { id: documentId, fileName: upload.name, status: "validated", rowCount: parsed.rows.length }, importedCases: parsed.rows.length, warnings: parsed.errors }, { status: 201 });
     }
 
@@ -124,36 +118,28 @@ export async function POST(request: Request) {
 
     const candidates = await db.select({
       id: recoveryCases.id,
+      stage: recoveryCases.stage,
+      updatedAt: recoveryCases.updatedAt,
       customer: recoveryCases.customer,
       customerTin: recoveryCases.customerTin,
       invoiceReference: recoveryCases.invoiceReference,
       expectedWhtKobo: recoveryCases.expectedWhtKobo,
-      reportingPeriod: recoveryCases.reportingPeriod,
-    }).from(recoveryCases).where(and(ne(recoveryCases.stage, "closed"), ne(recoveryCases.stage, "recognised"))).orderBy(desc(recoveryCases.updatedAt)).limit(500);
+      reportingPeriod: ledgerPeriod,
+    }).from(recoveryCases).where(and(ne(recoveryCases.stage, "closed"), ne(recoveryCases.stage, "recognised")));
     const selected = chooseReceiptCandidate(ai.extraction, candidates);
-    let match: { caseId: string; stage: string; exceptionCode: string; confidence: number } | null = null;
-    if (selected) {
-      const outcome = evaluateReceiptMatch(ai.extraction, selected.candidate);
-      await db.update(recoveryCases).set({
-        receiptNumber: ai.extraction.receiptNumber || null,
-        receiptAmountKobo: ai.extraction.whtAmountKobo,
-        receiptBeneficiaryTin: ai.extraction.beneficiaryTin || null,
-        reportingPeriod: ai.extraction.reportingPeriod || selected.candidate.reportingPeriod,
-        sourceDocumentId: documentId,
-        stage: outcome.stage,
-        exceptionCode: outcome.exceptionCode,
-        confidence: outcome.confidence,
-        updatedAt: new Date().toISOString(),
-      }).where(eq(recoveryCases.id, selected.candidate.id));
-      match = { caseId: selected.candidate.id, ...outcome };
-      await db.insert(auditEvents).values({ id: crypto.randomUUID(), caseId: selected.candidate.id, documentId, eventType: "DETERMINISTIC_MATCH_COMPLETED", actor: "system", detailJson: JSON.stringify({ candidateScore: selected.score, ...outcome, ruleVersion: "2026.07" }) });
-    } else {
-      await db.insert(auditEvents).values({ id: crypto.randomUUID(), documentId, eventType: "RECEIPT_UNMATCHED", actor: "system", detailJson: JSON.stringify({ invoiceReference: ai.extraction.invoiceReference }) });
-    }
-    await db.update(evidenceDocuments).set({ status: selected ? "ready_for_review" : "unmatched", rowCount: 1, aiModel: ai.model, aiResponseId: ai.responseId }).where(eq(evidenceDocuments.id, documentId));
-    return Response.json({ document: { id: documentId, fileName: upload.name, status: selected ? "ready_for_review" : "unmatched", rowCount: 1 }, ai: { configured: true, provider: "deepseek", model: ai.model, extraction: ai.extraction }, match }, { status: 201 });
+    const match = selected && {
+      caseId: selected.candidate.id,
+      ...evaluateReceiptMatch(ai.extraction, selected.candidate),
+    };
+    const applied = await recordReceipt(getD1(), documentId, ai.extraction, ai.model, ai.responseId,
+      selected && match ? { ...match, score: selected.score, previousStage: selected.candidate.stage, previousUpdate: selected.candidate.updatedAt } : null);
+    return Response.json({
+      document: { id: documentId, fileName: upload.name, status: applied ? "ready_for_review" : "unmatched", rowCount: 1 },
+      ai: { configured: true, provider: "deepseek", model: ai.model, extraction: ai.extraction },
+      match: applied ? match : null,
+    }, { status: 201 });
   } catch (error) {
-    if (documentPersisted && persistedDocumentId) {
+    if (persistedDocumentId) {
       try {
         await getDb().update(evidenceDocuments).set({ status: "processing_failed", errorMessage: error instanceof Error ? error.message.slice(0, 500) : "Unexpected processing error." }).where(eq(evidenceDocuments.id, persistedDocumentId));
       } catch { /* The structured error log below remains the source of truth if D1 is unavailable. */ }

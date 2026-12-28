@@ -17,9 +17,10 @@ export type CandidateCase = {
   reportingPeriod: string;
 };
 
-const normalize = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
+export const normalize = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
 
-export function chooseReceiptCandidate(receipt: ReceiptExtraction, cases: CandidateCase[]) {
+export function chooseReceiptCandidate<T extends CandidateCase>(receipt: ReceiptExtraction, cases: T[]) {
+  if (!normalize(receipt.invoiceReference)) return null;
   const ranked = cases.map((candidate) => {
     let score = 0;
     if (receipt.invoiceReference && normalize(receipt.invoiceReference) === normalize(candidate.invoiceReference)) score += 60;
@@ -28,13 +29,19 @@ export function chooseReceiptCandidate(receipt: ReceiptExtraction, cases: Candid
     if (receipt.reportingPeriod && normalize(receipt.reportingPeriod) === normalize(candidate.reportingPeriod)) score += 5;
     return { candidate, score };
   }).sort((left, right) => right.score - left.score);
-  return ranked[0] && ranked[0].score >= 60 ? ranked[0] : null;
+  const best = ranked[0];
+  if (!best || best.score < 60) return null;
+  const tied = ranked.filter(({ score }) => score === best.score);
+  if (tied.length === 1) return best;
+  const tin = normalize(receipt.beneficiaryTin);
+  const identified = tied.filter(({ candidate }) => tin && normalize(candidate.customerTin) === tin);
+  return identified.length === 1 ? identified[0] : null;
 }
 
 export function evaluateReceiptMatch(receipt: ReceiptExtraction, candidate: CandidateCase) {
   const amountMissing = receipt.whtAmountKobo === null;
-  const tinMissing = !receipt.beneficiaryTin;
-  const periodMissing = !receipt.reportingPeriod;
+  const tinMissing = !normalize(receipt.beneficiaryTin) || !normalize(candidate.customerTin);
+  const periodMissing = !normalize(receipt.reportingPeriod) || !normalize(candidate.reportingPeriod);
   const tinMismatch = Boolean(candidate.customerTin && receipt.beneficiaryTin && normalize(candidate.customerTin) !== normalize(receipt.beneficiaryTin));
   const amountMismatch = receipt.whtAmountKobo !== null && Math.abs(receipt.whtAmountKobo - candidate.expectedWhtKobo) > 10000;
   const periodMismatch = Boolean(candidate.reportingPeriod && receipt.reportingPeriod && normalize(candidate.reportingPeriod) !== normalize(receipt.reportingPeriod));

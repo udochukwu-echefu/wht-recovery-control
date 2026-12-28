@@ -29,6 +29,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { normalize } from "@/lib/matching";
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 
 type CaseStage =
@@ -92,6 +93,10 @@ type PersistentCase = {
   exceptionCode: string;
   confidence: number;
   updatedAt: string;
+  createdAt: string;
+  receiptInvoice: string | null;
+  receiptPeriod: string | null;
+  receiptDocumentId: string | null;
 };
 
 const stageLabels: Record<CaseStage, string> = {
@@ -293,12 +298,22 @@ const exceptionLabels: Record<string, string> = {
   NO_OPEN_EXCEPTION: "No open exception",
 };
 
+function timestamp(value: string) {
+  return new Date(value.includes("T") ? value : value.replace(" ", "T") + "Z");
+}
+
+function compareField(label: string, ledger: string, receipt: string | null): MatchCheck {
+  const book = normalize(ledger);
+  const evidence = normalize(receipt ?? "");
+  return { label, bookValue: ledger || "Not provided", evidenceValue: receipt || "Not extracted",
+    result: !book || !evidence ? "missing" : book === evidence ? "match" : "mismatch" };
+}
+
 function persistentCaseToView(item: PersistentCase): RecoveryCase {
   const stage = Object.hasOwn(stageLabels, item.stage) ? item.stage as CaseStage : "detected";
   const amount = item.expectedWhtKobo / 100;
   const receiptAmount = item.receiptAmountKobo === null ? null : item.receiptAmountKobo / 100;
-  const amountMatches = receiptAmount !== null && Math.abs(receiptAmount - amount) <= 100;
-  const tinMatches = Boolean(item.customerTin && item.receiptBeneficiaryTin && item.customerTin.replace(/\W/g, "") === item.receiptBeneficiaryTin.replace(/\W/g, ""));
+  const amountMatches = item.receiptAmountKobo !== null && Math.abs(item.receiptAmountKobo - item.expectedWhtKobo) <= 10000;
   return {
     id: item.id,
     customer: item.customer,
@@ -306,12 +321,12 @@ function persistentCaseToView(item: PersistentCase): RecoveryCase {
     amount,
     stage,
     exception: exceptionLabels[item.exceptionCode] ?? item.exceptionCode.replaceAll("_", " ").toLowerCase(),
-    age: Math.max(0, Math.floor((Date.now() - new Date(item.updatedAt).getTime()) / 86_400_000)),
+    age: Math.max(0, Math.floor((Date.now() - timestamp(item.createdAt).getTime()) / 86_400_000)),
     owner: "Unassigned",
     confidence: item.confidence,
-    updated: new Date(item.updatedAt).toLocaleString("en-NG", { dateStyle: "medium", timeStyle: "short" }),
-    nextAction: stage === "matched" ? "Review the extracted fields and approve recognition" : stage === "in-dispute" ? "Request a corrected receipt from the deducting customer" : "Attach a WHT receipt to complete the evidence chain",
-    narrative: item.receiptNumber ? "AI extracted the receipt fields. Rule set 2026.07 then compared them with the ledger candidate; the reviewer owns the final decision." : "The ledger payment gap created this candidate. A receipt is still needed before the evidence can be matched.",
+    updated: timestamp(item.updatedAt).toLocaleString("en-NG", { dateStyle: "medium", timeStyle: "short" }),
+    nextAction: stage === "closed" ? "No further action" : stage === "recognised" ? "Confirm utilisation against the next eligible liability" : stage === "matched" ? (item.exceptionCode === "NO_OPEN_EXCEPTION" ? "Review the extracted fields and approve recognition" : "Resolve the receipt exception before recognition") : stage === "in-dispute" ? "Request a corrected receipt from the deducting customer" : "Attach a WHT receipt to complete the evidence chain",
+    narrative: item.receiptDocumentId ? "AI extracted the receipt fields. Rule set 2026.07 then compared them with the ledger candidate; the reviewer owns the final decision." : "The ledger payment gap created this candidate. A receipt is still needed before the evidence can be matched.",
     evidence: [
       { label: "Invoice", reference: item.invoiceReference, detail: formatNaira(item.invoiceGrossKobo / 100), state: "verified" },
       { label: "Payment", reference: "Imported ledger", detail: formatNaira(item.paymentNetKobo / 100), state: "verified" },
@@ -319,10 +334,10 @@ function persistentCaseToView(item: PersistentCase): RecoveryCase {
       { label: "Authority record", reference: "Not connected", detail: "Future integration", state: "pending" },
     ],
     checks: [
-      { label: "Invoice reference", bookValue: item.invoiceReference, evidenceValue: item.receiptNumber ? item.invoiceReference : "Not provided", result: item.receiptNumber ? "match" : "missing" },
-      { label: "Beneficiary TIN", bookValue: item.customerTin || "Not provided", evidenceValue: item.receiptBeneficiaryTin || "Not extracted", result: !item.receiptBeneficiaryTin ? "missing" : tinMatches ? "match" : "mismatch" },
+      compareField("Invoice reference", item.invoiceReference, item.receiptInvoice),
+      compareField("Beneficiary TIN", item.customerTin, item.receiptBeneficiaryTin),
       { label: "WHT amount", bookValue: formatNaira(amount), evidenceValue: receiptAmount === null ? "Not extracted" : formatNaira(receiptAmount), result: receiptAmount === null ? "missing" : amountMatches ? "match" : "mismatch" },
-      { label: "Reporting period", bookValue: item.reportingPeriod || "Not provided", evidenceValue: item.reportingPeriod || "Not extracted", result: item.reportingPeriod ? "match" : "missing" },
+      compareField("Reporting period", item.reportingPeriod, item.receiptPeriod),
     ],
   };
 }
@@ -341,6 +356,9 @@ function AppMark() {
 
 export default function Home() {
   const [view, setView] = useState<View>("overview");
+  const [demo, setDemo] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const loadVersion = useRef(0);
   const [cases, setCases] = useState(initialCases);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -348,6 +366,7 @@ export default function Home() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [draftVisible, setDraftVisible] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [importNotice, setImportNotice] = useState("");
   const [isImporting, setIsImporting] = useState(false);
   const [aiStatus, setAiStatus] = useState<AiStatus>({ configured: false, model: "deepseek-v4-flash", provider: "DeepSeek", release: "V4 Flash 0731" });
   const [importBatches, setImportBatches] = useState([
@@ -356,30 +375,31 @@ export default function Home() {
   ]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    let active = true;
-    const loadPersistentData = async () => {
-      try {
-        const [caseResponse, healthResponse] = await Promise.all([fetch("/api/cases"), fetch("/api/health")]);
-        if (healthResponse.ok) {
-          const health = await healthResponse.json() as { ai?: AiStatus };
-          if (active && health.ai) setAiStatus(health.ai);
-        }
-        if (!caseResponse.ok) return;
-        const data = await caseResponse.json() as {
-          cases?: PersistentCase[];
-          documents?: Array<{ name: string; rows: number; status: string; createdAt: string }>;
-        };
-        if (!active) return;
-        const persisted = (data.cases ?? []).map(persistentCaseToView);
-        setCases((current) => [...persisted, ...current.filter((item) => !persisted.some((saved) => saved.id === item.id))]);
-        if (data.documents?.length) setImportBatches(data.documents.map((document) => ({ name: document.name, rows: document.rows, status: document.status.replaceAll("_", " "), time: new Date(document.createdAt).toLocaleString("en-NG", { dateStyle: "medium", timeStyle: "short" }) })));
-      } catch {
-        // The seeded portfolio remains usable when local bindings have not started yet.
-      }
+  async function refreshCases(signal?: AbortSignal) {
+    const version = ++loadVersion.current;
+    const response = await fetch("/api/cases", { signal });
+    if (!response.ok) throw new Error("Cannot refresh cases");
+    const data = await response.json() as {
+      cases: PersistentCase[];
+      documents: Array<{ name: string; rows: number; status: string; createdAt: string }>;
     };
-    void loadPersistentData();
-    return () => { active = false; };
+    if (version !== loadVersion.current || (!data.cases.length && !data.documents.length)) return;
+    setDemo(false);
+    setCases(data.cases.map(persistentCaseToView));
+    setImportBatches(data.documents.map(document => ({
+      name: document.name, rows: document.rows, status: document.status.replaceAll("_", " "),
+      time: timestamp(document.createdAt).toLocaleString("en-NG", { dateStyle: "medium", timeStyle: "short" }),
+    })));
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void refreshCases(controller.signal).catch(() => {
+      if (!controller.signal.aborted) setToast("Saved cases unavailable. Showing demo data.");
+    });
+    void fetch("/api/health", { signal: controller.signal }).then(response => response.json() as Promise<{ ai?: AiStatus }>)
+      .then((health: { ai?: AiStatus }) => { if (health.ai) setAiStatus(health.ai); }).catch(() => {});
+    return () => controller.abort();
   }, []);
 
   const selectedCase = cases.find((item) => item.id === selectedId) ?? null;
@@ -418,66 +438,46 @@ export default function Home() {
   };
 
   const changeCaseStage = async (id: string, stage: CaseStage) => {
-    setCases((current) =>
-      current.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              stage,
-              updated: "Just now",
-              nextAction:
-                stage === "recognised"
-                  ? "Confirm utilisation against the next eligible liability"
-                  : stage === "closed"
-                    ? "No further action"
-                    : item.nextAction,
-            }
-          : item,
-      ),
-    );
-    if (id.length > 10) {
-      try {
+    if (saving) return;
+    setSaving(true);
+    try {
+      if (!demo) {
         const response = await fetch("/api/review", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ caseId: id, stage, note: "Decision recorded from case workspace" }) });
         if (!response.ok) throw new Error("Review save failed");
-      } catch {
-        notify("The screen changed, but the persistent review could not be saved");
-        return;
       }
+      setCases(current => current.map(item => item.id !== id ? item : {
+        ...item, stage, updated: "Just now",
+        nextAction: stage === "recognised" ? "Confirm utilisation against the next eligible liability" : "No further action",
+      }));
+      setDraftVisible(false);
+      notify(demo ? "Demo change only. No decision was saved." : "Review saved and audited");
+    } catch {
+      notify("Review could not be confirmed. Reload before retrying.");
+    } finally {
+      setSaving(false);
     }
-    notify(stage === "recognised" ? "Case marked as recognised and audited" : "Case closed with audit history preserved");
   };
 
-  const processUpload = async (file: File, documentText?: string) => {
-    const batch = {
-      name: file.name,
-      rows: file.name.toLowerCase().endsWith(".pdf") ? 1 : 0,
-      status: "Processing",
-      time: "Just now",
-    };
-    setImportBatches((current) => [batch, ...current]);
+  const processUpload = async (file: File) => {
     setIsImporting(true);
+    setImportNotice("");
     try {
       const form = new FormData();
       form.set("file", file);
-      if (documentText) form.set("documentText", documentText);
       const response = await fetch("/api/intake", { method: "POST", body: form });
-      const result = await response.json() as { error?: string; document?: { rows?: number; rowCount?: number; status: string }; importedCases?: number; ai?: { configured?: boolean; message?: string } };
-      if (!response.ok) throw new Error(result.error || "Import failed");
-      const rows = result.document?.rowCount ?? result.document?.rows ?? result.importedCases ?? 1;
-      const status = result.document?.status.replaceAll("_", " ") ?? "Complete";
-      setImportBatches((current) => current.map((item, index) => index === 0 ? { ...item, rows, status } : item));
-      if (result.ai?.configured === false) setAiStatus((current) => ({ ...current, configured: false }));
-      notify(result.ai?.message || `${file.name} processed and saved`);
-      const refresh = await fetch("/api/cases");
-      if (refresh.ok) {
-        const data = await refresh.json() as { cases?: PersistentCase[] };
-        const persisted = (data.cases ?? []).map(persistentCaseToView);
-        setCases((current) => [...persisted, ...current.filter((item) => !persisted.some((saved) => saved.id === item.id))]);
+      const result = await response.json() as { error?: string; errors?: string[]; warnings?: string[]; ai?: { message?: string } };
+      if (!response.ok) throw new Error(result.errors?.join(" ") || result.error || "Import failed");
+      const message = [result.ai?.message || (file.name + " saved."), ...(result.warnings ?? [])].join(" ");
+      try {
+        await refreshCases();
+        setImportNotice(message);
+      } catch {
+        setImportNotice(message + " Refresh failed. Reload to see saved records.");
       }
+      return true;
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Import failed";
-      setImportBatches((current) => current.map((item, index) => index === 0 ? { ...item, status: "Failed" } : item));
-      notify(message);
+      setImportNotice(error instanceof Error ? error.message : "Import failed");
+      return false;
     } finally {
       setIsImporting(false);
     }
@@ -491,14 +491,18 @@ export default function Home() {
 
   const handleReceiptText = async (text: string) => {
     const fileName = `wht-receipt-text-${new Date().toISOString().slice(0, 10)}.txt`;
-    await processUpload(new File([text], fileName, { type: "text/plain" }), text);
+    return processUpload(new File([text], fileName, { type: "text/plain" }));
   };
 
   const copyDraft = async () => {
     if (!selectedCase) return;
     const message = `Subject: WHT evidence required for ${selectedCase.invoice}\n\nHello ${selectedCase.customer} team,\n\nOur records show a WHT deduction of ${formatNaira(selectedCase.amount)} linked to invoice ${selectedCase.invoice}. ${selectedCase.nextAction}. Please share the supporting receipt or correction confirmation so we can complete our reconciliation.\n\nRegards,\nWHT Recovery Team`;
-    await navigator.clipboard?.writeText(message);
-    notify("Approved request copied to clipboard");
+    try {
+      await navigator.clipboard.writeText(message);
+      notify("Approved request copied to clipboard");
+    } catch {
+      notify("Clipboard unavailable. Copy the draft manually.");
+    }
   };
 
   const downloadPack = () => {
@@ -506,7 +510,7 @@ export default function Home() {
     const payload = JSON.stringify(
       {
         generatedAt: new Date().toISOString(),
-        disclaimer: "Synthetic portfolio demonstration. Practitioner validation required.",
+        disclaimer: demo ? "Synthetic portfolio demonstration." : "Practitioner validation required.",
         case: selectedCase,
       },
       null,
@@ -596,15 +600,19 @@ export default function Home() {
               <Activity size={18} />
               <span className="notification-dot" />
             </button>
-            <button className="primary-button" onClick={() => navigate("imports")}>
+            <button className="primary-button" aria-label="Import evidence" onClick={() => navigate("imports")}>
               <Upload size={17} />
-              Import evidence
+              <span>Import evidence</span>
             </button>
           </div>
         </header>
 
+        <p className="data-mode">{demo ? "Demo portfolio · Synthetic cases and simulated decisions" : "Saved portfolio · Up to 500 most recently updated cases"}</p>
         {selectedCase ? (
           <CaseWorkspace
+            key={selectedCase.id}
+            demo={demo}
+            saving={saving}
             recoveryCase={selectedCase}
             draftVisible={draftVisible}
             onBack={() => setSelectedId(null)}
@@ -639,14 +647,17 @@ export default function Home() {
             )}
 
             {view === "imports" && (
-              <ImportsView
-                batches={importBatches}
-                fileInputRef={fileInputRef}
-                onImport={handleImport}
-                onReceiptText={handleReceiptText}
-                isImporting={isImporting}
-                aiStatus={aiStatus}
-              />
+              <>
+                {importNotice && <p role="status" className="control-note">{importNotice}</p>}
+                <ImportsView
+                  batches={importBatches}
+                  fileInputRef={fileInputRef}
+                  onImport={handleImport}
+                  onReceiptText={handleReceiptText}
+                  isImporting={isImporting}
+                  aiStatus={aiStatus}
+                />
+              </>
             )}
 
             {view === "rules" && <RulesView />}
@@ -679,8 +690,14 @@ function Overview({
   onOpenCase: (id: string) => void;
   onViewCases: () => void;
 }) {
-  const priorityCases = cases
-    .filter((item) => item.stage !== "closed")
+  const open = cases.filter(item => item.stage !== "closed");
+  const ages = open.map(item => item.age).sort((a, b) => a - b);
+  const middle = Math.floor(ages.length / 2);
+  const median = ages.length % 2 ? ages[middle] : (ages[middle - 1] + ages[middle]) / 2;
+  const supported = open.filter(item => item.evidence.some(e => e.state === "verified"))
+    .reduce((sum, item) => sum + item.amount, 0);
+  const coverage = openAmount ? Math.round(100 * supported / openAmount) : 0;
+  const priorityCases = open.slice()
     .sort((a, b) => b.amount * Math.max(b.age, 1) - a.amount * Math.max(a.age, 1))
     .slice(0, 4);
 
@@ -692,22 +709,18 @@ function Overview({
           <h1>Turn evidence gaps into next actions.</h1>
           <p>Prioritise material receivables, understand each exception, and carry cases through recognition.</p>
         </div>
-        <div className="as-of">
-          <Clock3 size={16} />
-          Data refreshed 8 minutes ago
-        </div>
       </section>
 
       <section className="metric-strip" aria-label="Portfolio summary">
         <div>
           <span>Open portfolio</span>
           <strong>{formatNaira(openAmount)}</strong>
-          <small>Across 5 active cases</small>
+          <small>Across {open.length} active {open.length === 1 ? "case" : "cases"}</small>
         </div>
         <div>
           <span>Recognised or utilised</span>
           <strong>{formatNaira(recognisedAmount)}</strong>
-          <small className="positive-copy">34% of reviewed value</small>
+          <small className="positive-copy">Recognised and closed cases</small>
         </div>
         <div>
           <span>Needs intervention</span>
@@ -716,8 +729,8 @@ function Overview({
         </div>
         <div>
           <span>Median open age</span>
-          <strong>42 days</strong>
-          <small>Oldest case is 134 days</small>
+          <strong>{ages.length ? median + " days" : "—"}</strong>
+          <small>{ages.length ? "Oldest case is " + ages.at(-1) + " days" : "No open cases"}</small>
         </div>
       </section>
 
@@ -745,44 +758,25 @@ function Overview({
           </div>
           <div className="coverage-score">
             <div>
-              <strong>68%</strong>
+              <strong>{coverage}%</strong>
               <span>of open value has at least one supporting document</span>
             </div>
-            <div className="coverage-ring" aria-label="68 percent evidence coverage">
-              <span>68</span>
+            <div className="coverage-ring" style={{ background: `conic-gradient(var(--accent) ${coverage}%, var(--accent-soft) 0)` }} aria-label={coverage + " percent evidence coverage"}>
+              <span>{coverage}</span>
             </div>
           </div>
           <div className="pipeline-list">
-            <PipelineRow label="Detected" value="₦310k" count={1} width="28%" tone="neutral" />
-            <PipelineRow label="Evidence needed" value="₦185k" count={1} width="18%" tone="amber" />
-            <PipelineRow label="In dispute" value="₦750k" count={1} width="68%" tone="red" />
-            <PipelineRow label="Recognised" value="₦420k" count={1} width="42%" tone="green" />
+            {Object.entries(stageLabels).map(([stage, label]) => {
+              const group = open.filter(item => item.stage === stage);
+              const total = group.reduce((sum, item) => sum + item.amount, 0);
+              return group.length ? <PipelineRow key={stage} label={label} value={formatNaira(total)} count={group.length}
+                width={(openAmount ? 100 * total / openAmount : 0) + "%"}
+                tone={stage === "in-dispute" ? "red" : stage === "recognised" ? "green" : "neutral"} /> : null;
+            })}
           </div>
         </aside>
       </div>
 
-      <section className="activity-band">
-        <div className="section-heading">
-          <div>
-            <p className="section-kicker">Recent movement</p>
-            <h2>Case activity</h2>
-          </div>
-        </div>
-        <div className="activity-list">
-          <div>
-            <span className="activity-icon success"><BadgeCheck size={17} /></span>
-            <p><strong>Civic Works</strong> credit matched to authority record <span>29 Jul · AO</span></p>
-          </div>
-          <div>
-            <span className="activity-icon warning"><CircleAlert size={17} /></span>
-            <p><strong>Alpha Energy</strong> moved to dispute after TIN validation <span>Today · System</span></p>
-          </div>
-          <div>
-            <span className="activity-icon neutral"><Mail size={17} /></span>
-            <p><strong>Metro Foods</strong> receipt request drafted for approval <span>Yesterday · AA</span></p>
-          </div>
-        </div>
-      </section>
     </>
   );
 }
@@ -802,7 +796,7 @@ function PipelineRow({
 }) {
   return (
     <div className="pipeline-row">
-      <div><span>{label}</span><span>{count} case</span></div>
+      <div><span>{label}</span><span>{count} {count === 1 ? "case" : "cases"}</span></div>
       <div className="pipeline-track"><span className={`pipeline-fill ${tone}`} style={{ width }} /></div>
       <strong>{value}</strong>
     </div>
@@ -900,7 +894,7 @@ function RecoveryTable({
               <td className="numeric"><strong>{formatNaira(item.amount)}</strong><span>{item.confidence}% confidence</span></td>
               <td><StageBadge stage={item.stage} /></td>
               {!compact && <td><span className="exception-copy">{item.exception}</span></td>}
-              <td><strong>{item.age ? `${item.age}d` : "—"}</strong></td>
+              <td><strong>{item.stage === "closed" ? "—" : `${item.age}d`}</strong></td>
               <td><span className={item.owner === "Unassigned" ? "owner unassigned" : "owner"}>{item.owner}</span></td>
               <td><button className="row-button" aria-label={`Open ${item.customer} case`}><ChevronRight size={17} /></button></td>
             </tr>
@@ -922,7 +916,7 @@ function ImportsView({
   batches: { name: string; rows: number; status: string; time: string }[];
   fileInputRef: React.RefObject<HTMLInputElement | null>;
   onImport: (event: ChangeEvent<HTMLInputElement>) => void;
-  onReceiptText: (text: string) => Promise<void>;
+  onReceiptText: (text: string) => Promise<boolean>;
   isImporting: boolean;
   aiStatus: AiStatus;
 }) {
@@ -931,8 +925,7 @@ function ImportsView({
   const submitReceiptText = async () => {
     const text = receiptText.trim();
     if (text.length < 20) return;
-    await onReceiptText(text);
-    setReceiptText("");
+    if (await onReceiptText(text)) setReceiptText("");
   };
 
   return (
@@ -988,7 +981,7 @@ function ImportsView({
         </div>
         <label>
           <span className="sr-only">WHT receipt text</span>
-          <textarea value={receiptText} onChange={(event) => setReceiptText(event.target.value)} placeholder="Receipt no: RCP-22814&#10;Beneficiary TIN: 01234567-0001&#10;Invoice: INV-1042&#10;WHT amount: NGN 750,000&#10;Period: March 2026" />
+          <textarea disabled={isImporting} value={receiptText} onChange={(event) => setReceiptText(event.target.value)} placeholder="Receipt no: RCP-22814&#10;Beneficiary TIN: 01234567-0001&#10;Invoice: INV-1042&#10;WHT amount: NGN 750,000&#10;Period: March 2026" />
         </label>
         <button className="primary-button" disabled={isImporting || receiptText.trim().length < 20} onClick={() => void submitReceiptText()}>
           {isImporting ? <RefreshCw className="spin" size={17} /> : <Sparkles size={17} />}
@@ -1067,6 +1060,7 @@ function RulesView() {
 }
 
 function CaseWorkspace({
+  demo, saving,
   recoveryCase,
   draftVisible,
   onBack,
@@ -1076,6 +1070,8 @@ function CaseWorkspace({
   onRecognise,
   onClose,
 }: {
+  demo: boolean;
+  saving: boolean;
   recoveryCase: RecoveryCase;
   draftVisible: boolean;
   onBack: () => void;
@@ -1095,7 +1091,7 @@ function CaseWorkspace({
         <div className="case-actions">
           <button className="secondary-button" onClick={onDownload}><Download size={17} /> Export pack</button>
           {recoveryCase.stage === "recognised" ? (
-            <button className="primary-button" onClick={onClose}><CheckCircle2 size={17} /> Close as utilised</button>
+            <button className="primary-button" disabled={saving} onClick={onClose}><CheckCircle2 size={17} /> Close as utilised</button>
           ) : (
             <button className="primary-button" onClick={onToggleDraft}><Mail size={17} /> Draft next action</button>
           )}
@@ -1116,7 +1112,7 @@ function CaseWorkspace({
       </section>
 
       <section className="case-facts">
-        <div><span>Case age</span><strong>{recoveryCase.age ? `${recoveryCase.age} days` : "Closed"}</strong></div>
+        <div><span>Case age</span><strong>{recoveryCase.stage === "closed" ? "Closed" : `${recoveryCase.age} days`}</strong></div>
         <div><span>Owner</span><strong>{recoveryCase.owner}</strong></div>
         <div><span>Last movement</span><strong>{recoveryCase.updated}</strong></div>
         <div><span>Evidence coverage</span><strong>{verifiedCount} of 4 verified</strong></div>
@@ -1196,22 +1192,48 @@ function CaseWorkspace({
             {recoveryCase.stage !== "recognised" && recoveryCase.stage !== "closed" && (
               <button className="secondary-button full-button" onClick={onToggleDraft}><Mail size={17} /> Prepare request</button>
             )}
-            {!allMatched && recoveryCase.stage !== "recognised" && recoveryCase.stage !== "closed" && (
-              <button className="quiet-button full-button" onClick={onRecognise}><BadgeCheck size={17} /> Reviewer: mark recognised</button>
+            {recoveryCase.stage !== "recognised" && recoveryCase.stage !== "closed" && (
+              <button className="quiet-button full-button" disabled={saving} onClick={onRecognise}><BadgeCheck size={17} /> {allMatched ? "Mark recognised" : "Reviewer override: mark recognised"}</button>
             )}
           </section>
 
           <section className="case-timeline">
             <div className="section-heading"><div><p className="section-kicker">Audit trail</p><h2>Case history</h2></div></div>
-            <div className="timeline-list">
-              <div><span /><p><strong>Match run completed</strong><small>{recoveryCase.updated} · Rules 2026.07</small></p></div>
-              <div><span /><p><strong>{recoveryCase.exception}</strong><small>System exception recorded</small></p></div>
-              <div><span /><p><strong>Candidate confirmed</strong><small>AO · Reviewer decision</small></p></div>
-              <div><span /><p><strong>Case created</strong><small>Imported from July ledger</small></p></div>
-            </div>
+            {demo ? <p>Demo case. No saved history.</p> :
+              <AuditHistory key={recoveryCase.stage} caseId={recoveryCase.id} />}
           </section>
         </aside>
       </div>
     </div>
   );
+}
+
+type HistoryEvent = { id: string; actor: string; eventType: string; createdAt: string; detailJson: string };
+
+function AuditHistory({ caseId }: { caseId: string }) {
+  const [events, setEvents] = useState<HistoryEvent[]>([]);
+  const [message, setMessage] = useState("Loading history…");
+  useEffect(() => {
+    const controller = new AbortController();
+    async function load() {
+      const response = await fetch("/api/audit?caseId=" + encodeURIComponent(caseId), { signal: controller.signal });
+      if (!response.ok) throw new Error();
+      const data = await response.json() as { events: HistoryEvent[] };
+      setEvents(data.events);
+      setMessage(data.events.length ? "" : "No recorded events.");
+    }
+    void load().catch(() => { if (!controller.signal.aborted) setMessage("History unavailable."); });
+    return () => controller.abort();
+  }, [caseId]);
+  return <div className="timeline-list">
+    {message}
+    {events.map(event => {
+      let stage = "";
+      if (event.eventType === "REVIEW_DECISION") {
+        try { stage = JSON.parse(event.detailJson).stage ?? ""; } catch { /* Older events may lack structured details. */ }
+      }
+      return <div key={event.id}><span /><p><strong>{event.eventType.replaceAll("_", " ").toLowerCase()} {stage}</strong>
+        <small>{timestamp(event.createdAt).toLocaleString("en-NG")} · {event.actor}</small></p></div>;
+    })}
+  </div>;
 }

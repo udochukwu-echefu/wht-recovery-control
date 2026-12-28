@@ -1,3 +1,4 @@
+import { moneyToKobo } from "./money.ts";
 import type { ReceiptExtraction } from "./matching";
 
 type DeepSeekResponse = {
@@ -59,7 +60,7 @@ export async function extractReceiptText({
       messages: [
         {
           role: "system",
-          content: "You extract facts from Nigerian withholding-tax receipts. Never infer a missing identifier, amount, or reporting period. Use an empty string for missing text. Return amount digits in naira without commas or a currency symbol. Evidence quotes must be short exact snippets from the supplied text.",
+          content: "You extract facts from Nigerian withholding-tax receipts. Never infer a missing identifier, amount, or reporting period. Use an empty string for missing text. Return amount digits in naira without commas or a currency symbol. Evidence quotes must be short exact snippets containing the field value from the supplied text. Preserve the original text for non-amount values.",
         },
         { role: "user", content: `Extract this WHT receipt text:\n\n${text}` },
       ],
@@ -85,16 +86,33 @@ export async function extractReceiptText({
   const readField = (name: typeof fieldNames[number]) => {
     const field = parsed[name];
     if (!isRecord(field)) throw new Error(`DeepSeek extraction omitted ${name}.`);
+    const value = typeof field.value === "string" ? field.value.trim() : "";
+    const evidenceQuote = typeof field.evidence_quote === "string" ? field.evidence_quote.trim() : "";
+    if ((value && !evidenceQuote) || !text.includes(evidenceQuote)) {
+      throw new Error("Receipt evidence does not match the source text.");
+    }
+    if (name !== "wht_amount" && value && !evidenceQuote.toLowerCase().includes(value.toLowerCase())) {
+      throw new Error("Receipt value is missing from its evidence.");
+    }
+    if (field.page_number != null && (typeof field.page_number !== "number" || !Number.isSafeInteger(field.page_number) || field.page_number < 1)) {
+      throw new Error("Invalid receipt page number.");
+    }
     return {
-      value: typeof field.value === "string" ? field.value.trim() : "",
+      value, evidenceQuote,
       confidence: typeof field.confidence === "number" ? Math.max(0, Math.min(100, Math.round(field.confidence))) : 0,
-      evidenceQuote: typeof field.evidence_quote === "string" ? field.evidence_quote.trim() : "",
-      pageNumber: typeof field.page_number === "number" ? Math.round(field.page_number) : null,
+      pageNumber: field.page_number ?? null,
     };
   };
   const values = Object.fromEntries(fieldNames.map((name) => [name, readField(name)]));
-  const amountText = values.wht_amount.value.replace(/[^0-9.]/g, "");
-  const amount = amountText ? Number(amountText) : Number.NaN;
+  const amountText = values.wht_amount.value;
+  const whtAmountKobo = amountText ? moneyToKobo(amountText) : null;
+  if (whtAmountKobo !== null) {
+    if (!Number.isFinite(whtAmountKobo)) throw new Error("Invalid receipt amount.");
+    const quoted = values.wht_amount.evidenceQuote.match(/-?\d[\d,]*(?:\.\d+)?/g) ?? [];
+    if (!quoted.some((amount: string) => moneyToKobo(amount) === whtAmountKobo)) {
+      throw new Error("Receipt amount is missing from its evidence.");
+    }
+  }
 
   return {
     responseId: typeof body.id === "string" ? body.id : "",
@@ -104,7 +122,7 @@ export async function extractReceiptText({
       beneficiaryTin: values.beneficiary_tin.value,
       invoiceReference: values.invoice_reference.value,
       receiptNumber: values.receipt_number.value,
-      whtAmountKobo: Number.isFinite(amount) ? Math.round(amount * 100) : null,
+      whtAmountKobo,
       reportingPeriod: values.reporting_period.value,
       fields: Object.fromEntries(fieldNames.map((name) => [name, { confidence: values[name].confidence, evidenceQuote: values[name].evidenceQuote, pageNumber: values[name].pageNumber }])),
     },
